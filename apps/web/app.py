@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import wave
 from html.parser import HTMLParser
@@ -24,6 +25,16 @@ import secrets
 
 import requests
 from flask import Flask, jsonify, request, send_from_directory, session, redirect, url_for
+
+try:
+    from flask_sock import Sock
+except ImportError:
+    Sock = None
+
+try:
+    import websocket as ws_client
+except ImportError:
+    ws_client = None
 
 import config
 
@@ -44,6 +55,8 @@ app.secret_key = os.environ.get('SECRET_KEY', 'diu-assistant-session-secret-2026
 app.config['MAX_CONTENT_LENGTH'] = 30 * 1024 * 1024  # 30MB max upload
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
+sock = Sock(app) if Sock is not None else None
 
 # ── CORS Helper ──────────────────────────────────────────────────────────────
 def cors_response(data_or_response, status_code=200):
@@ -1201,9 +1214,518 @@ def tts_endpoint():
         }, 200)
 
 
+# ── Gemini Live API (Real-Time Bidirectional Voice Chat) ─────────────────────
+GEMINI_LIVE_WS_BASE = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+
+FALLBACK_LIVE_MODELS = [
+    "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    "models/gemini-2.5-flash-native-audio-preview-09-2025",
+]
+
+_live_models_cache = {'ts': 0.0, 'models': []}
+
+
+def _normalize_model_id(model_id: str) -> str:
+    m = (model_id or '').strip()
+    if not m:
+        return ''
+    return m if m.startswith('models/') else f'models/{m}'
+
+
+def _score_live_model(model_name: str) -> int:
+    name = model_name.lower()
+    if '2.0-flash-live' in name:
+        return -100  # deprecated
+    score = 0
+    if 'gemini-4' in name:
+        score += 50
+    elif 'gemini-3.8' in name:
+        score += 45
+    elif 'gemini-3.5' in name or 'gemini-3.1' in name:
+        score += 40
+    elif 'gemini-2.5' in name:
+        score += 35
+    if 'native-audio' in name or 'live' in name:
+        score += 20
+    if 'translate' in name:
+        score -= 10
+    return score
+
+
+def get_gemini_live_models(api_key: str) -> list:
+    """
+    Returns an ordered list of candidate Gemini Live API (`bidiGenerateContent`)
+    models, combining explicit config override, cached dynamic discovery, and fallbacks.
+    """
+    candidates = []
+    if config.GEMINI_LIVE_MODEL:
+        candidates.append(_normalize_model_id(config.GEMINI_LIVE_MODEL))
+
+    now = time.time()
+    discovered = _live_models_cache['models']
+    if not discovered or (now - _live_models_cache['ts']) > 600:
+        try:
+            res = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+                timeout=8,
+            )
+            if res.ok:
+                raw_models = res.json().get('models', [])
+                bidi = []
+                for m in raw_models:
+                    methods = m.get('supportedGenerationMethods', []) or []
+                    name = m.get('name', '')
+                    if name and any('bidigeneratecontent' in str(x).lower() for x in methods):
+                        bidi.append(_normalize_model_id(name))
+                bidi.sort(key=_score_live_model, reverse=True)
+                if bidi:
+                    discovered = bidi
+                    _live_models_cache['models'] = discovered
+                    _live_models_cache['ts'] = now
+        except Exception as e:
+            logger.warning(f"[Gemini Live] Model discovery skipped: {e}")
+
+    for m in discovered + FALLBACK_LIVE_MODELS:
+        norm = _normalize_model_id(m)
+        if norm and norm not in candidates:
+            candidates.append(norm)
+
+    return candidates
+
+
+def build_live_setup_payload(model_name: str, gender: str = 'male', mode: str = 'general', history: list = None) -> dict:
+    voice_name = "Puck" if str(gender).lower() == 'male' else "Kore"
+
+    mode_hint = ""
+    if mode == 'rag':
+        mode_hint = "\n- RAG mode is active: prioritize calling `search_legal_documents` for legal questions."
+    elif mode == 'web':
+        mode_hint = "\n- Web Search mode is active: call `search_web_legal` whenever recent updates or web sources help."
+
+    context_block = ""
+    if isinstance(history, list) and history:
+        turns = []
+        for h in history[-6:]:
+            if isinstance(h, dict) and h.get('role') in ('user', 'assistant') and h.get('content'):
+                role_lbl = 'User' if h['role'] == 'user' else 'Assistant'
+                snippet = re.sub(r'\s+', ' ', str(h['content'])).strip()[:280]
+                turns.append(f"{role_lbl}: {snippet}")
+        if turns:
+            context_block = "\n\nRecent conversation context:\n" + "\n".join(turns)
+
+    system_text = (
+        "You are Legal Copilot BD — a real-time conversational AI legal assistant for Bangladesh laws, "
+        "statutes, acts, constitutional provisions, judicial precedents, and procedural research.\n"
+        "Voice guidelines:\n"
+        "- Speak naturally, clearly, and concisely as in a live phone call.\n"
+        "- Automatically respond in the language spoken by the user (Bengali / বাংলা or English).\n"
+        "- Do not read markdown symbols, asterisks, or raw URLs out loud.\n"
+        "- Use `search_legal_documents` to look up specific Bangladesh statutes, sections, acts, or case laws.\n"
+        "- Use `search_web_legal` for recent Bangladesh legal news, gazettes, or public notices.\n"
+        "- Provide accurate legal research assistance while noting where formal legal counsel applies."
+        f"{mode_hint}{context_block}"
+    )
+
+    return {
+        "setup": {
+            "model": _normalize_model_id(model_name),
+            "systemInstruction": {
+                "parts": [{"text": system_text}]
+            },
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": voice_name
+                        }
+                    }
+                }
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "tools": [{
+                "functionDeclarations": [
+                    {
+                        "name": "search_legal_documents",
+                        "description": (
+                            "Search the indexed Bangladesh legal knowledge base (Constitution, Penal Code, "
+                            "CrPC, CPC, Labour Act, Companies Act, statutes, and uploaded legal PDFs)."
+                        ),
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "The legal topic, statute, section, or question to search."
+                                }
+                            },
+                            "required": ["query"]
+                        }
+                    },
+                    {
+                        "name": "search_web_legal",
+                        "description": "Search the web for recent Bangladesh legal news, gazettes, judgments, or notices.",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "query": {
+                                    "type": "STRING",
+                                    "description": "The web search query."
+                                }
+                            },
+                            "required": ["query"]
+                        }
+                    }
+                ]
+            }]
+        }
+    }
+
+
+def execute_live_tool_call(fn_name: str, args: dict) -> tuple:
+    """
+    Executes a Live API function call (`search_legal_documents` or `search_web_legal`)
+    and returns `(tool_result_dict, frontend_sources_list)`.
+    """
+    query = str((args or {}).get('query', '')).strip()
+    if not query:
+        return ({'error': 'Empty query'}, [])
+
+    if fn_name == 'search_legal_documents':
+        try:
+            res = requests.post(
+                f"{config.RAG_SERVER_URL}/ask",
+                json={'question': query, 'history': [], 'top_k': 5},
+                timeout=25,
+            )
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, dict) and not data.get('error'):
+                    raw_sources = data.get('sources') if isinstance(data.get('sources'), list) else []
+                    cited = [s for s in raw_sources if isinstance(s, dict) and s.get('cited')]
+                    shown = cited if cited else raw_sources
+                    sources = []
+                    for s in shown[:5]:
+                        if isinstance(s, dict):
+                            title = s.get('source') or s.get('title') or 'Document'
+                            if s.get('page'):
+                                title += f" · p.{s['page']}"
+                            sources.append({
+                                'title': title,
+                                'url': s.get('url', ''),
+                                'favicon': s.get('favicon', '📄'),
+                                'snippet': s.get('snippet', ''),
+                            })
+                    return ({
+                        'answer': data.get('answer', ''),
+                        'sources': [s['title'] for s in sources],
+                    }, sources)
+        except Exception as e:
+            logger.warning(f"[Gemini Live] RAG tool call fallback: {e}")
+
+        return ({
+            'status': 'rag_offline',
+            'note': 'Local RAG server is currently unreachable. Answer using general Bangladesh legal knowledge.',
+        }, [])
+
+    if fn_name == 'search_web_legal':
+        try:
+            results = search_via_serpapi(query) if config.SERPAPI_KEY else search_via_ddg(query)
+            sources = [
+                {
+                    'title': r.get('title') or r.get('url') or 'Web Result',
+                    'url': r.get('url', ''),
+                    'favicon': get_domain_favicon(r.get('url', '')),
+                }
+                for r in results[:4]
+                if r.get('url')
+            ]
+            summary = [
+                f"{r.get('title', '')}: {r.get('snippet', '')} ({r.get('url', '')})"
+                for r in results[:5]
+            ]
+            return ({'results': summary}, sources)
+        except Exception as e:
+            logger.warning(f"[Gemini Live] Web search tool error: {e}")
+            return ({'error': str(e)}, [])
+
+    return ({'error': f'Unknown function: {fn_name}'}, [])
+
+
+@app.route('/api/live/status', methods=['GET', 'OPTIONS'])
+def live_status_endpoint():
+    if request.method == 'OPTIONS':
+        return cors_response('', 204)
+    if not config.TESTING_NO_REFRESH if hasattr(config, 'TESTING_NO_REFRESH') else not app.config.get('TESTING'):
+        config.refresh_env_if_missing()
+    return cors_response({
+        'configured': bool(config.GEMINI_API_KEY),
+        'websocket_available': bool(sock is not None and ws_client is not None),
+    }, 200)
+
+
+if sock is not None:
+    @sock.route('/ws/live')
+    def gemini_live_ws(ws):
+        """
+        Bidirectional WebSocket bridge between browser Web Audio and Google Gemini Live API.
+        Keeps GEMINI_API_KEY private on the server and executes RAG / Web tools inline.
+        """
+        client_lock = threading.Lock()
+        upstream_lock = threading.Lock()
+        closed_event = threading.Event()
+
+        def send_client(payload: dict):
+            if closed_event.is_set():
+                return
+            try:
+                with client_lock:
+                    ws.send(json.dumps(payload, ensure_ascii=False))
+            except Exception:
+                closed_event.set()
+
+        if not app.config.get('TESTING'):
+            config.refresh_env_if_missing()
+        api_key = config.GEMINI_API_KEY
+        if not api_key:
+            send_client({
+                'type': 'error',
+                'code': 'NO_API_KEY',
+                'message': 'GEMINI_API_KEY is not configured. Add GEMINI_API_KEY to your .env file to enable Live Voice.',
+            })
+            return
+
+        if ws_client is None:
+            send_client({
+                'type': 'error',
+                'code': 'NO_WS_CLIENT',
+                'message': 'Server missing websocket-client package. Run: pip install websocket-client flask-sock',
+            })
+            return
+
+        # 1. Read optional client init frame (gender, mode, history)
+        gender = 'male'
+        mode = 'general'
+        history = []
+        buffered_first_msg = None
+
+        try:
+            first_raw = ws.receive(timeout=8)
+            if first_raw:
+                first_msg = json.loads(first_raw)
+                if isinstance(first_msg, dict) and first_msg.get('type') == 'init':
+                    gender = first_msg.get('gender') or 'male'
+                    mode = first_msg.get('mode') or 'general'
+                    history = first_msg.get('history') if isinstance(first_msg.get('history'), list) else []
+                else:
+                    buffered_first_msg = first_msg
+        except Exception as e:
+            logger.warning(f"[Gemini Live] Failed reading client init frame: {e}")
+
+        # 2. Connect upstream to Gemini BidiGenerateContent with automatic model cascade
+        candidates = get_gemini_live_models(api_key)
+        upstream_ws = None
+        active_model = None
+        last_err = None
+
+        ws_url = f"{GEMINI_LIVE_WS_BASE}?key={api_key}"
+        for model_name in candidates:
+            conn = None
+            try:
+                conn = ws_client.create_connection(ws_url, timeout=12)
+                setup_payload = build_live_setup_payload(model_name, gender=gender, mode=mode, history=history)
+                conn.send(json.dumps(setup_payload))
+                conn.settimeout(10)
+                ack_raw = conn.recv()
+                if isinstance(ack_raw, bytes):
+                    ack_raw = ack_raw.decode('utf-8', errors='replace')
+                ack = json.loads(ack_raw) if ack_raw else {}
+                if 'setupComplete' in ack:
+                    conn.settimeout(None)
+                    upstream_ws = conn
+                    active_model = model_name.replace('models/', '')
+                    logger.info(f"[Gemini Live] Connected using model: {active_model}")
+                    break
+                else:
+                    last_err = f"{model_name} unexpected setup reply: {str(ack)[:180]}"
+                    logger.warning(f"[Gemini Live] {last_err}")
+                    conn.close()
+            except Exception as e:
+                last_err = f"{model_name}: {e}"
+                logger.warning(f"[Gemini Live] Handshake failed for {model_name}: {e}")
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        if upstream_ws is None:
+            send_client({
+                'type': 'error',
+                'code': 'UPSTREAM_CONNECT_FAILED',
+                'message': f"Could not connect to Gemini Live API ({last_err or 'all models failed'}).",
+            })
+            return
+
+        def send_upstream(payload: dict):
+            if closed_event.is_set():
+                return
+            try:
+                with upstream_lock:
+                    upstream_ws.send(json.dumps(payload))
+            except Exception as e:
+                logger.debug(f"[Gemini Live] Upstream send closed: {e}")
+                closed_event.set()
+
+        voice_name = "Puck" if str(gender).lower() == 'male' else "Kore"
+        send_client({
+            'type': 'ready',
+            'model': active_model,
+            'voice': voice_name,
+        })
+
+        # 3. Background reader: Gemini -> Browser
+        def upstream_reader():
+            try:
+                while not closed_event.is_set():
+                    raw = upstream_ws.recv()
+                    if not raw:
+                        break
+                    if isinstance(raw, bytes):
+                        raw = raw.decode('utf-8', errors='replace')
+                    msg = json.loads(raw)
+
+                    sc = msg.get('serverContent')
+                    if isinstance(sc, dict):
+                        if sc.get('interrupted'):
+                            send_client({'type': 'interrupted'})
+
+                        model_turn = sc.get('modelTurn')
+                        if isinstance(model_turn, dict):
+                            for part in (model_turn.get('parts') or []):
+                                if not isinstance(part, dict) or part.get('thought'):
+                                    continue
+                                inline = part.get('inlineData')
+                                if isinstance(inline, dict) and inline.get('data'):
+                                    send_client({
+                                        'type': 'audio',
+                                        'data': inline['data'],
+                                        'mimeType': inline.get('mimeType', 'audio/pcm;rate=24000'),
+                                    })
+
+                        in_tr = sc.get('inputTranscription')
+                        if isinstance(in_tr, dict) and in_tr.get('text'):
+                            send_client({'type': 'input_transcript', 'text': in_tr['text']})
+
+                        out_tr = sc.get('outputTranscription')
+                        if isinstance(out_tr, dict) and out_tr.get('text'):
+                            send_client({'type': 'output_transcript', 'text': out_tr['text']})
+
+                        if sc.get('turnComplete'):
+                            send_client({'type': 'turn_complete'})
+
+                    tool_call = msg.get('toolCall')
+                    if isinstance(tool_call, dict):
+                        fn_calls = tool_call.get('functionCalls') or []
+                        if fn_calls:
+                            fn_responses = []
+                            collected_sources = []
+                            for fc in fn_calls:
+                                fn_name = fc.get('name', '')
+                                fn_id = fc.get('id', '')
+                                fn_args = fc.get('args') or {}
+                                detail = (
+                                    'Searching Bangladesh legal documents…'
+                                    if fn_name == 'search_legal_documents'
+                                    else 'Searching the web…'
+                                )
+                                send_client({'type': 'status', 'state': 'searching', 'detail': detail})
+                                res_dict, srcs = execute_live_tool_call(fn_name, fn_args)
+                                collected_sources.extend(srcs)
+                                resp_item = {
+                                    'name': fn_name,
+                                    'response': {'result': res_dict},
+                                }
+                                if fn_id:
+                                    resp_item['id'] = fn_id
+                                fn_responses.append(resp_item)
+
+                            if collected_sources:
+                                send_client({'type': 'sources', 'sources': collected_sources[:5]})
+
+                            send_upstream({'toolResponse': {'functionResponses': fn_responses}})
+                            send_client({'type': 'status', 'state': 'listening'})
+            except Exception as e:
+                if not closed_event.is_set():
+                    logger.info(f"[Gemini Live] Upstream stream ended: {e}")
+            finally:
+                closed_event.set()
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+
+        reader_thread = threading.Thread(target=upstream_reader, daemon=True)
+        reader_thread.start()
+
+        def handle_client_msg(cmsg: dict):
+            if not isinstance(cmsg, dict):
+                return
+            mtype = cmsg.get('type')
+            if mtype == 'audio' and cmsg.get('data'):
+                send_upstream({
+                    'realtimeInput': {
+                        'audio': {
+                            'mimeType': cmsg.get('mimeType') or 'audio/pcm;rate=16000',
+                            'data': cmsg['data'],
+                        }
+                    }
+                })
+            elif mtype == 'text' and cmsg.get('text'):
+                send_upstream({
+                    'clientContent': {
+                        'turns': [{
+                            'role': 'user',
+                            'parts': [{'text': str(cmsg['text'])[:2000]}],
+                        }],
+                        'turnComplete': True,
+                    }
+                })
+            elif mtype == 'stop':
+                closed_event.set()
+
+        # 4. Foreground loop: Browser -> Gemini
+        try:
+            if buffered_first_msg:
+                handle_client_msg(buffered_first_msg)
+
+            while not closed_event.is_set():
+                raw_client = ws.receive()
+                if raw_client is None:
+                    break
+                try:
+                    cmsg = json.loads(raw_client)
+                except Exception:
+                    continue
+                handle_client_msg(cmsg)
+        except Exception as e:
+            logger.debug(f"[Gemini Live] Client WebSocket closed: {e}")
+        finally:
+            closed_event.set()
+            try:
+                upstream_ws.close()
+            except Exception:
+                pass
+
+
 # ── Server Runner ────────────────────────────────────────────────────────────
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     host = os.environ.get('HOST', '127.0.0.1')
     logger.info(f"Starting Flask server on http://{host}:{port}")
-    app.run(host=host, port=port, debug=False)
+    app.run(host=host, port=port, debug=False, threaded=True)

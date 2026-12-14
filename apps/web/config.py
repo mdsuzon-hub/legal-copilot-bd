@@ -5,7 +5,14 @@ BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent.parent
 
 # Load .env file safely without external dependencies
-def _load_env_file(filepath: Path):
+def _clean_secret(val: str) -> str:
+    v = (val or '').strip().strip("'\"")
+    if v.lower().startswith('your_') and v.lower().endswith('_here'):
+        return ''
+    return v
+
+
+def _load_env_file(filepath: Path, override: bool = False):
     if not filepath.is_file():
         return
     try:
@@ -17,7 +24,7 @@ def _load_env_file(filepath: Path):
                 k, v = line.split('=', 1)
                 k = k.strip()
                 v = v.strip().strip("'\"")
-                if k and k not in os.environ:
+                if k and (override or k not in os.environ):
                     os.environ[k] = v
     except Exception:
         pass
@@ -26,10 +33,25 @@ _load_env_file(ROOT_DIR / '.env')
 _load_env_file(BASE_DIR / '.env')
 
 # Groq API Key
-GROQ_API_KEY = os.environ.get('GROQ_API_KEY', '').strip()
+GROQ_API_KEY = _clean_secret(os.environ.get('GROQ_API_KEY', ''))
 
-# Gemini API Key (for high-fidelity Text-to-Speech)
-GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '').strip()
+# Gemini API Key (for Live Voice Chat & high-fidelity Text-to-Speech)
+GEMINI_API_KEY = _clean_secret(os.environ.get('GEMINI_API_KEY', ''))
+GEMINI_LIVE_MODEL = os.environ.get('GEMINI_LIVE_MODEL', '').strip()
+
+
+def refresh_env_if_missing():
+    """Hot-reload .env if API keys were added after server startup."""
+    global GROQ_API_KEY, GEMINI_API_KEY, GEMINI_LIVE_MODEL
+    if not GEMINI_API_KEY or not GROQ_API_KEY:
+        _load_env_file(ROOT_DIR / '.env', override=True)
+        _load_env_file(BASE_DIR / '.env', override=True)
+        if not GROQ_API_KEY:
+            GROQ_API_KEY = _clean_secret(os.environ.get('GROQ_API_KEY', ''))
+        if not GEMINI_API_KEY:
+            GEMINI_API_KEY = _clean_secret(os.environ.get('GEMINI_API_KEY', ''))
+        if not GEMINI_LIVE_MODEL:
+            GEMINI_LIVE_MODEL = os.environ.get('GEMINI_LIVE_MODEL', '').strip()
 
 # Groq Model
 GROQ_MODEL = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b').strip() or 'openai/gpt-oss-120b'

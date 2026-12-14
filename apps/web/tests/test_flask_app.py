@@ -252,6 +252,187 @@ class TestFlaskWebApp(unittest.TestCase):
             self.assertEqual(data.get('mime_type'), 'audio/wav')
             self.assertTrue(len(data.get('audio_base64', '')) > 0)
 
+    # ── Gemini Live Voice Tests ──────────────────────────────────────────────
+    def test_index_contains_live_voice_ui(self):
+        res = self.client.get('/')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn(b'id="home-voice-btn"', res.data)
+        self.assertIn(b'id="chat-voice-btn"', res.data)
+        self.assertIn(b'id="live-voice-overlay"', res.data)
+        self.assertIn(b'openLiveVoice()', res.data)
+
+    def test_live_status_endpoint(self):
+        with patch.object(config, 'GEMINI_API_KEY', ''):
+            res = self.client.get('/api/live/status')
+            self.assertEqual(res.status_code, 200)
+            data = res.get_json()
+            self.assertFalse(data['configured'])
+
+        with patch.object(config, 'GEMINI_API_KEY', 'test_live_key'):
+            res = self.client.get('/api/live/status')
+            self.assertEqual(res.status_code, 200)
+            data = res.get_json()
+            self.assertTrue(data['configured'])
+            self.assertTrue(data['websocket_available'])
+
+    def test_build_live_setup_payload(self):
+        payload = app.build_live_setup_payload(
+            'gemini-3.1-flash-live-preview',
+            gender='female',
+            mode='rag',
+            history=[{'role': 'user', 'content': 'What is Section 302 of Penal Code?'}],
+        )
+        setup = payload['setup']
+        self.assertEqual(setup['model'], 'models/gemini-3.1-flash-live-preview')
+        self.assertEqual(setup['generationConfig']['responseModalities'], ['AUDIO'])
+        voice_cfg = setup['generationConfig']['speechConfig']['voiceConfig']['prebuiltVoiceConfig']
+        self.assertEqual(voice_cfg['voiceName'], 'Kore')
+        self.assertIn('inputAudioTranscription', setup)
+        self.assertIn('outputAudioTranscription', setup)
+        sys_txt = setup['systemInstruction']['parts'][0]['text']
+        self.assertIn('Section 302', sys_txt)
+        fn_names = [f['name'] for f in setup['tools'][0]['functionDeclarations']]
+        self.assertIn('search_legal_documents', fn_names)
+        self.assertIn('search_web_legal', fn_names)
+
+    @patch('requests.get')
+    def test_get_gemini_live_models_discovery(self, mock_get):
+        app._live_models_cache['ts'] = 0.0
+        app._live_models_cache['models'] = []
+
+        mock_resp = MagicMock()
+        mock_resp.ok = True
+        mock_resp.json.return_value = {
+            'models': [
+                {
+                    'name': 'models/gemini-2.0-flash-live-001',
+                    'supportedGenerationMethods': ['bidiGenerateContent'],
+                },
+                {
+                    'name': 'models/gemini-3.1-flash-live-preview',
+                    'supportedGenerationMethods': ['bidiGenerateContent'],
+                },
+                {
+                    'name': 'models/gemini-2.5-pro',
+                    'supportedGenerationMethods': ['generateContent'],
+                },
+            ]
+        }
+        mock_get.return_value = mock_resp
+
+        with patch.object(config, 'GEMINI_LIVE_MODEL', ''):
+            models = app.get_gemini_live_models('fake_key')
+            self.assertEqual(models[0], 'models/gemini-3.1-flash-live-preview')
+            self.assertNotIn('models/gemini-2.5-pro', models)
+
+    @patch('requests.post')
+    def test_execute_live_tool_call_rag(self, mock_post):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'answer': 'Section 497 CrPC governs bail in non-bailable cases.',
+            'sources': [{'source': 'CrPC_1898.pdf', 'page': 142, 'cited': True}],
+        }
+        mock_post.return_value = mock_resp
+
+        result, sources = app.execute_live_tool_call('search_legal_documents', {'query': 'bail CrPC 497'})
+        self.assertIn('Section 497', result['answer'])
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]['title'], 'CrPC_1898.pdf · p.142')
+
+    def test_ws_live_bridge_roundtrip(self):
+        import queue
+        import socket
+        import threading
+        from werkzeug.serving import make_server
+        import websocket as ws_lib
+
+        # Find an ephemeral free port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+
+        server = make_server('127.0.0.1', port, app.app, threaded=True)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        # Fake upstream Gemini WebSocket
+        real_create_connection = ws_lib.create_connection
+        upstream_sent = []
+        incoming_q = queue.Queue()
+        incoming_q.put(b'{"setupComplete": {}}')
+        incoming_q.put(json.dumps({
+            'serverContent': {
+                'inputTranscription': {'text': 'What is bail?'},
+                'modelTurn': {
+                    'parts': [
+                        {'thought': True, 'text': 'internal reasoning'},
+                        {'inlineData': {'mimeType': 'audio/pcm;rate=24000', 'data': 'AAAA'}},
+                    ]
+                },
+                'outputTranscription': {'text': 'Bail is temporary release.'},
+                'turnComplete': True,
+            }
+        }).encode('utf-8'))
+
+        class FakeUpstreamWS:
+            def settimeout(self, t):
+                pass
+
+            def send(self, data):
+                upstream_sent.append(json.loads(data))
+
+            def recv(self):
+                return incoming_q.get(timeout=5)
+
+            def close(self):
+                incoming_q.put('')
+
+        try:
+            # 1. Without API key -> returns NO_API_KEY error
+            with patch.object(config, 'GEMINI_API_KEY', ''):
+                c1 = real_create_connection(f'ws://127.0.0.1:{port}/ws/live', timeout=5)
+                err_msg = json.loads(c1.recv())
+                self.assertEqual(err_msg['type'], 'error')
+                self.assertEqual(err_msg['code'], 'NO_API_KEY')
+                c1.close()
+
+            # 2. With API key & mocked Gemini upstream -> full audio & transcript roundtrip
+            with patch.object(config, 'GEMINI_API_KEY', 'fake_live_key'), \
+                 patch.object(app, 'get_gemini_live_models', return_value=['models/gemini-3.1-flash-live-preview']), \
+                 patch('app.ws_client.create_connection', return_value=FakeUpstreamWS()):
+
+                c2 = real_create_connection(f'ws://127.0.0.1:{port}/ws/live', timeout=5)
+                c2.send(json.dumps({'type': 'init', 'gender': 'male', 'mode': 'general', 'history': []}))
+
+                received_types = []
+                for _ in range(5):
+                    frame = json.loads(c2.recv())
+                    received_types.append(frame['type'])
+                    if frame['type'] == 'turn_complete':
+                        break
+
+                self.assertIn('ready', received_types)
+                self.assertIn('input_transcript', received_types)
+                self.assertIn('audio', received_types)
+                self.assertIn('output_transcript', received_types)
+                self.assertIn('turn_complete', received_types)
+
+                # Send client audio chunk and ensure it maps to realtimeInput.audio
+                c2.send(json.dumps({'type': 'audio', 'data': 'BBBB', 'mimeType': 'audio/pcm;rate=16000'}))
+                c2.send(json.dumps({'type': 'stop'}))
+                c2.close()
+
+                # Wait briefly for server loop to flush
+                srv_check_deadline = app.time.time() + 1.0
+                while app.time.time() < srv_check_deadline and len(upstream_sent) < 2:
+                    app.time.sleep(0.02)
+
+                self.assertIn('setup', upstream_sent[0])
+                self.assertEqual(upstream_sent[1]['realtimeInput']['audio']['data'], 'BBBB')
+        finally:
+            server.shutdown()
+
 
 if __name__ == '__main__':
     unittest.main()
